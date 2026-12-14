@@ -1,6 +1,7 @@
 /* vi: set sw=4 ts=4: */
 /*
  * Copyright (C) 2003 by Glenn McGrath
+ * Modified 2026-12-12: optional per-file atomic installation.
  * SELinux support: by Yuichi Nakamura <ynakam@hitachisoft.jp>
  *
  * Licensed under GPLv2 or later, see file LICENSE in this source tree.
@@ -15,6 +16,15 @@
 //config:	bool "Enable long options"
 //config:	default y
 //config:	depends on INSTALL && LONG_OPTS
+//config:
+//config:config FEATURE_INSTALL_ATOMIC
+//config:	bool "Enable --atomic file replacement"
+//config:	default y
+//config:	depends on FEATURE_INSTALL_LONG_OPTIONS && !SELINUX
+//config:	help
+//config:	Prepare regular files in the destination directory and rename
+//config:	each into place after all requested operations succeed.
+//config:	Requires a trusted directory. Does not implement SELinux labeling.
 
 //applet:IF_INSTALL(APPLET(install, BB_DIR_USR_BIN, BB_SUID_DROP))
 
@@ -22,6 +32,7 @@
 
 /* -v, -b, -c are ignored */
 //usage:#define install_trivial_usage
+//usage:	IF_FEATURE_INSTALL_ATOMIC("[--atomic] ")
 //usage:	"[-cdDsp] [-o USER] [-g GRP] [-m MODE] [-t DIR] [SOURCE]... DEST"
 //usage:#define install_full_usage "\n\n"
 //usage:       "Copy files and set attributes\n"
@@ -34,6 +45,9 @@
 //usage:     "\n	-g GRP	Set group ownership"
 //usage:     "\n	-m MODE	Set permissions"
 //usage:     "\n	-t DIR	Install to DIR"
+//usage:	IF_FEATURE_INSTALL_ATOMIC(
+//usage:     "\n	--atomic	Replace each regular file only after success"
+//usage:	)
 //usage:	IF_SELINUX(
 //usage:     "\n	-Z	Set security context"
 //usage:	)
@@ -53,6 +67,9 @@ static const char install_longopts[] ALIGN1 =
 	"mode\0"                Required_argument "m"
 	"owner\0"               Required_argument "o"
 	"target-directory\0"	Required_argument "t"
+	IF_FEATURE_INSTALL_ATOMIC(
+	"atomic\0"              No_argument       "\xfe"
+	)
 /* autofs build insists of using -b --suffix=.orig */
 /* TODO? (short option for --suffix is -S) */
 # if ENABLE_SELINUX
@@ -102,6 +119,174 @@ static void setdefaultfilecon(const char *path)
 
 #endif
 
+enum {
+	OPT_c             = 1 << 0,
+	OPT_v             = 1 << 1,
+	OPT_b             = 1 << 2,
+	OPT_MKDIR_LEADING = 1 << 3,
+	OPT_DIRECTORY     = 1 << 4,
+	OPT_PRESERVE_TIME = 1 << 5,
+	OPT_STRIP         = 1 << 6,
+	OPT_GROUP         = 1 << 7,
+	OPT_MODE          = 1 << 8,
+	OPT_OWNER         = 1 << 9,
+	OPT_TARGET        = 1 << 10,
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+	OPT_ATOMIC        = 1 << 11, /* first long-only option */
+#elif ENABLE_SELINUX
+	OPT_SET_SECURITY_CONTEXT = 1 << 11,
+	OPT_PRESERVE_SECURITY_CONTEXT = 1 << 12,
+#endif
+};
+
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+/*
+ * The parent directory and strip executable must be trusted.  We do not
+ * serialize competing writers.  No operation here writes through dest.
+ */
+static int check_target(const char *dest, const struct stat *src)
+{
+	struct stat st;
+
+	if (lstat(dest, &st) < 0) {
+		if (errno == ENOENT)
+			return 0;
+		bb_perror_msg("can't stat '%s'", dest);
+		return -1;
+	}
+	if (src->st_dev == st.st_dev && src->st_ino == st.st_ino) {
+		bb_error_msg("'%s' is the input file", dest);
+		return -1;
+	}
+	if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+		bb_error_msg("'%s' must be a single-link regular file", dest);
+		return -1;
+	}
+	return 0;
+}
+
+/* Return zero only after publishing the prepared file. */
+static int atomic_install(const char *src, const char *dest, int opts,
+		mode_t mode, uid_t uid, gid_t gid)
+{
+	struct stat st;
+	char *dir, *tmp = NULL;
+	const char *step = "inspect input";
+	int in = -1, out = -1;
+	int created = 0;
+	int rc = -1;
+
+	/* Reject special files before open, including FIFOs without a writer. */
+	if (lstat(src, &st) < 0)
+		goto error;
+	if (!S_ISREG(st.st_mode))
+		goto bad_source;
+	in = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (in < 0 || fstat(in, &st) < 0)
+		goto error;
+	if (!S_ISREG(st.st_mode)) {
+ bad_source:
+		bb_error_msg("'%s' must be a regular file", src);
+		goto done;
+	}
+	if (check_target(dest, &st) < 0)
+		goto done;
+
+	/* Use a fixed-length name, even for a NAME_MAX destination.
+	 * Make sure a new destination cannot itself match the template. */
+	dir = xstrdup(dest);
+	tmp = concat_path_file(dirname(dir),
+		is_prefixed_with(bb_basename(dest), ".bb-install-")
+		? ".bb-tmp-XXXXXX" : ".bb-install-XXXXXX");
+	free(dir);
+	step = "create temporary file";
+	out = mkstemp(tmp);
+	if (out < 0)
+		goto error;
+	created = 1;
+	if (bb_copyfd_eof(in, out) < 0)
+		goto done; /* libbb reported the I/O error */
+	step = "close input";
+	if (close(in) < 0) {
+		in = -1;
+		goto error;
+	}
+	in = -1;
+
+	if (opts & OPT_STRIP) {
+		char *args[] = { (char *)"strip", (char *)"-p", (char *)"--", tmp, NULL };
+		struct stat stripped;
+
+		/* strip may replace the inode. Close first and reopen by name.
+		 * A restrictive umask can remove even the owner's access. */
+		step = "prepare strip";
+		if (fchmod(out, 0600) < 0)
+			goto error;
+		if (close(out) < 0) {
+			out = -1;
+			goto error;
+		}
+		out = -1;
+		if (spawn_and_wait(args) != 0) {
+			bb_error_msg("strip failed for '%s'", src);
+			goto done;
+		}
+		step = "reopen stripped file";
+		out = open(tmp, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+		if (out < 0 || fstat(out, &stripped) < 0)
+			goto error;
+		if (!S_ISREG(stripped.st_mode) || stripped.st_nlink != 1) {
+			bb_error_msg("unexpected strip output for '%s'", src);
+			goto done;
+		}
+	}
+	if (opts & OPT_PRESERVE_TIME) {
+		struct timespec ts[2] = { st.st_atim, st.st_mtim };
+
+		step = "preserve timestamps";
+		if (futimens(out, ts) < 0)
+			goto error;
+	}
+	/* chown may clear set-id bits, so apply the final mode afterwards. */
+	step = "set ownership";
+	if ((opts & (OPT_OWNER | OPT_GROUP)) && fchown(out, uid, gid) < 0)
+		goto error;
+	step = "set permissions";
+	if (fchmod(out, mode) < 0)
+		goto error;
+	step = "sync temporary file";
+	if (fsync(out) < 0)
+		goto error;
+	step = "close temporary file";
+	if (close(out) < 0) {
+		out = -1;
+		goto error;
+	}
+	out = -1;
+	/* The only commit point. Never unlink dest or fall back to copy. */
+	step = "rename temporary file";
+	if (rename(tmp, dest) < 0)
+		goto error;
+	created = 0;
+	rc = 0;
+	if (ENABLE_FEATURE_VERBOSE && (opts & OPT_v))
+		printf("'%s' -> '%s'\n", src, dest);
+	goto done;
+
+ error:
+	bb_perror_msg("can't %s for '%s' -> '%s'", step, src, dest);
+ done:
+	if (in >= 0)
+		close(in);
+	if (out >= 0)
+		close(out);
+	if (created && unlink(tmp) < 0)
+		bb_perror_msg("can't remove '%s'", tmp);
+	free(tmp);
+	return rc;
+}
+#endif
+
 int install_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int install_main(int argc, char **argv)
 {
@@ -122,23 +307,6 @@ int install_main(int argc, char **argv)
 	security_context_t scontext;
 	bool use_default_selinux_context = 1;
 #endif
-	enum {
-		OPT_c             = 1 << 0,
-		OPT_v             = 1 << 1,
-		OPT_b             = 1 << 2,
-		OPT_MKDIR_LEADING = 1 << 3,
-		OPT_DIRECTORY     = 1 << 4,
-		OPT_PRESERVE_TIME = 1 << 5,
-		OPT_STRIP         = 1 << 6,
-		OPT_GROUP         = 1 << 7,
-		OPT_MODE          = 1 << 8,
-		OPT_OWNER         = 1 << 9,
-		OPT_TARGET        = 1 << 10,
-#if ENABLE_SELINUX
-		OPT_SET_SECURITY_CONTEXT = 1 << 11,
-		OPT_PRESERVE_SECURITY_CONTEXT = 1 << 12,
-#endif
-	};
 
 	/* -c exists for backwards compatibility, it's needed */
 	/* -b is ignored ("make a backup of each existing destination file") */
@@ -153,6 +321,13 @@ int install_main(int argc, char **argv)
 	);
 	argc -= optind;
 	argv += optind;
+
+	if (argc == 0)
+		bb_show_usage();
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+	if ((opts & OPT_ATOMIC) && (opts & OPT_DIRECTORY))
+		bb_show_usage();
+#endif
 
 #if ENABLE_SELINUX
 	if (opts & (OPT_PRESERVE_SECURITY_CONTEXT|OPT_SET_SECURITY_CONTEXT)) {
@@ -179,8 +354,13 @@ int install_main(int argc, char **argv)
 		copy_flags |= FILEUTILS_PRESERVE_STATUS;
 	}
 	mode = 0755; /* GNU coreutils 6.10 compat */
-	if (opts & OPT_MODE)
+	if (opts & OPT_MODE) {
 		mode = bb_parse_mode(mode_str, mode);
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+		if ((opts & OPT_ATOMIC) && mode == (mode_t)-1)
+			bb_error_msg_and_die("invalid mode '%s'", mode_str);
+#endif
+	}
 	uid = (opts & OPT_OWNER) ? get_ug_id(uid_str, xuname2uid) : getuid();
 	gid = (opts & OPT_GROUP) ? get_ug_id(gid_str, xgroup2gid) : getgid();
 
@@ -191,8 +371,15 @@ int install_main(int argc, char **argv)
 		argc--;
 		last = argv[argc];
 		argv[argc] = NULL;
-		/* coreutils install resolves link in this case, don't use lstat */
-		isdir = stat(last, &statbuf) < 0 ? 0 : S_ISDIR(statbuf.st_mode);
+		/* Only ordinary install follows a link to a directory here. */
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+		if (opts & OPT_ATOMIC) {
+			isdir = lstat(last, &statbuf) == 0 && S_ISDIR(statbuf.st_mode);
+			if (argc > 1 && !isdir)
+				bb_error_msg_and_die("'%s' is not a directory", last);
+		} else
+#endif
+			isdir = stat(last, &statbuf) < 0 ? 0 : S_ISDIR(statbuf.st_mode);
 	}
 
 	if (argc < 1)
@@ -218,14 +405,28 @@ int install_main(int argc, char **argv)
 				 * -D -t DIR1/DIR2/F3 FILE: create DIR1/DIR2/F3, copy FILE there
 				 * -D FILE DIR1/DIR2/F3: create DIR1/DIR2, copy FILE there as F3
 				 */
-				bb_make_directory((opts & OPT_TARGET) ? ddir : dirname(ddir), 0755, mkdir_flags);
-				/* errors are not checked. copy_file
-				 * will fail if dir is not created.
-				 */
+				if (bb_make_directory((opts & OPT_TARGET) ? ddir : dirname(ddir),
+						0755, mkdir_flags) != 0) {
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+					if (opts & OPT_ATOMIC) {
+						free(ddir);
+						ret = EXIT_FAILURE;
+						continue;
+					}
+#endif
+					/* Ordinary install lets copy_file report the error. */
+				}
 				free(ddir);
 			}
 			if (isdir)
 				dest = concat_path_file(last, bb_basename(arg));
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+			if (opts & OPT_ATOMIC) {
+				if (atomic_install(arg, dest, opts, mode, uid, gid) != 0)
+					ret = EXIT_FAILURE;
+				goto next;
+			}
+#endif
 			if (copy_file(arg, dest, copy_flags) != 0) {
 				/* copy is not made */
 				ret = EXIT_FAILURE;

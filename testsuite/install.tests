@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+. ./testing.sh
+
+d=$(mktemp -d ./install.test.XXXXXX) || exit 1
+trap 'rm -rf "$d"' EXIT
+testing "install default copy" \
+	'install -m 0644 input "$d/a" && cat "$d/a"' 'new' 'new' ''
+optional FEATURE_INSTALL_ATOMIC
+testing "install atomic replacement" \
+	'install --atomic -m 0600 input "$d/a" && cat "$d/a"' 'updated' 'updated' ''
+optional FEATURE_INSTALL_ATOMIC
+testing "install atomic missing input" \
+	'echo old >"$d/b"; ! install --atomic "$d/missing" "$d/b" 2>/dev/null && cat "$d/b"' \
+	'old\n' '' ''
+optional FEATURE_INSTALL_ATOMIC
+testing "install atomic refuses symlink target" \
+	'echo safe >"$d/c"; ln -s c "$d/link"; ! install --atomic input "$d/link" 2>/dev/null && test -L "$d/link" && cat "$d/c"' \
+	'safe\n' 'unsafe' ''
+optional FEATURE_INSTALL_ATOMIC
+testing "install atomic same file" \
+	'! install --atomic input input 2>/dev/null && cat input' 'same' 'same' ''
+optional FEATURE_INSTALL_ATOMIC
+testing "install atomic -D -t" \
+	'install --atomic -D -t "$d/dir" input && cat "$d/dir/input"' 'data' 'data' ''
+exit "$FAILCOUNT"
